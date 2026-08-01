@@ -1,0 +1,21 @@
+{
+  "name": "hrmailsender",
+  "version": "2.0.0",
+  "description": "Scheduled cold-application mailer: rotates 30 templates across 3 Gmail accounts to send 30 resume emails a day to HR contacts in MongoDB",
+  "main": "src/app.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/app.js",
+    "import": "node scripts/import-hrs.js",
+    "test:send": "node scripts/test-send.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.1",
+    "express": "^5.2.1",
+    "mongoose": "^8.6.0",
+    "node-cron": "^4.6.0",
+    "nodemailer": "^6.9.2"
+  }
+}
