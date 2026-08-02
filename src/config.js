@@ -82,6 +82,23 @@ const config = {
   jitterMinMs: parseInt(process.env.JITTER_MIN_MS || '20000', 10),
   jitterMaxMs: parseInt(process.env.JITTER_MAX_MS || '240000', 10),
 
+  // Syntax + MX/DNS check before a record is allowed to consume a send slot.
+  // Set EMAIL_VALIDATION=false to restore the old "send to whatever is in the DB" behaviour.
+  emailValidation: process.env.EMAIL_VALIDATION !== 'false',
+  emailRecheckDays: parseInt(process.env.EMAIL_RECHECK_DAYS || '30', 10),
+  mxCacheTtlDays: parseInt(process.env.MX_CACHE_TTL_DAYS || '7', 10),
+  dnsTimeoutMs: parseInt(process.env.DNS_TIMEOUT_MS || '5000', 10),
+  // Explicit DNS servers for MX lookups. Leave empty to use the system resolver — but note
+  // dns.resolveMx() talks DNS directly (c-ares) instead of going through the OS, so a host
+  // whose resolv config points somewhere dead (a stopped local resolver, a VPN client) fails
+  // every lookup. The validator auto-falls back to public resolvers in that case.
+  dnsServers: String(process.env.DNS_SERVERS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
+  // Loop guard: how many invalid records a single round may discard while hunting for a good one.
+  maxValidationSkipsPerRound: parseInt(process.env.MAX_VALIDATION_SKIPS_PER_ROUND || '50', 10),
+
   resumePath: path.resolve(process.env.RESUME_PATH || path.join(__dirname, '..', 'public', 'Anish_Resume.pdf')),
   resumeFileName: process.env.RESUME_FILE_NAME || 'Anish_Kumar_Resume.pdf',
 

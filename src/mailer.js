@@ -7,6 +7,7 @@ const SendLog = require('./models/SendLog');
 const { pickTemplate } = require('./templates/picker');
 const { render } = require('./templates/render');
 const { dayKey, clock, sleep, randomBetween } = require('./utils/time');
+const { validateEmail } = require('./validator');
 
 const MAX_ATTEMPTS = 3;
 
@@ -63,6 +64,10 @@ async function claimNextHr() {
       isMailSent: { $ne: true },
       permanentlyFailed: { $ne: true },
       Email: { $exists: true, $nin: ['', null] },
+      // $ne:false, not true — records that have never been checked have no field at all
+      // and must stay claimable, same reasoning as the `attempts` clause below.
+      // Dropped entirely when validation is off, so EMAIL_VALIDATION=false is a true no-op.
+      ...(config.emailValidation ? { emailValid: { $ne: false } } : {}),
       // `attempts: {$lt: N}` alone would exclude every pre-existing record, because a
       // missing field does not match $lt. Imported rows have no `attempts` yet.
       $or: [{ attempts: { $exists: false } }, { attempts: { $lt: MAX_ATTEMPTS } }],
@@ -70,6 +75,109 @@ async function claimNextHr() {
     { $inc: { attempts: 1 }, $set: { lastAttemptAt: new Date() } },
     { sort: { _id: 1 }, new: true }
   ).lean();
+}
+
+/** True when this record's verdict is recent enough to trust without re-checking DNS. */
+function verdictIsFresh(hr) {
+  if (hr.emailValid !== true || !hr.emailCheckedAt) return false;
+  const ageMs = Date.now() - new Date(hr.emailCheckedAt).getTime();
+  return ageMs < config.emailRecheckDays * 24 * 60 * 60 * 1000;
+}
+
+/**
+ * Validates a claimed record, reusing the stored verdict when it is still fresh.
+ * Returns the validator's tri-state result; `valid: null` (DNS unknown) is never persisted.
+ */
+async function ensureEmailChecked(hr) {
+  if (!config.emailValidation) return { valid: true, code: 'disabled', reason: 'validation disabled' };
+  if (verdictIsFresh(hr)) return { valid: true, code: hr.emailCheckCode, reason: hr.emailCheckReason };
+
+  const result = await validateEmail(hr.Email);
+
+  if (result.valid === true) {
+    await HrRecord.updateOne(
+      { _id: hr._id },
+      {
+        $set: {
+          emailValid: true,
+          emailCheckedAt: new Date(),
+          emailCheckCode: result.code,
+          emailCheckReason: result.reason,
+        },
+      }
+    );
+  }
+
+  return result;
+}
+
+/**
+ * Retires a record whose address cannot receive mail.
+ *
+ * The `attempts` decrement undoes the increment claimNextHr() applied when it selected
+ * this row: a validation skip is not a delivery attempt, and without this a record could
+ * exhaust its retry budget on checks that never transmitted anything.
+ */
+async function markInvalid(hr, verdict, day) {
+  await HrRecord.updateOne(
+    { _id: hr._id },
+    {
+      $set: {
+        emailValid: false,
+        emailCheckedAt: new Date(),
+        emailCheckCode: verdict.code,
+        emailCheckReason: verdict.reason,
+        permanentlyFailed: true,
+        lastError: `invalid address: ${verdict.reason}`,
+      },
+      $inc: { attempts: -1 },
+    }
+  );
+
+  await SendLog.create({
+    day,
+    accountId: 'validator',
+    hrId: hr._id,
+    toEmail: hr.Email,
+    company: hr.Company,
+    status: 'skipped-invalid',
+    error: `${verdict.code}: ${verdict.reason}`,
+  });
+
+  console.warn(`[skip-invalid] ${hr.Email}: ${verdict.reason}`);
+}
+
+/**
+ * Claims the next HR record whose address passes validation.
+ *
+ * Invalid records are retired and the loop immediately claims a replacement, so a bad
+ * address costs a DNS lookup rather than one of the day's send slots. Runs before the
+ * jitter sleep in runRound(), so skips are near-instant.
+ *
+ * Returns null both when the list is exhausted and when the skip budget runs out;
+ * `summary.skipLimitHit` tells the caller which, so it does not report an empty database.
+ */
+async function claimValidHr(summary) {
+  summary.skipLimitHit = false;
+
+  for (let skips = 0; skips <= config.maxValidationSkipsPerRound; skips += 1) {
+    const hr = await claimNextHr();
+    if (!hr) return null;
+
+    const verdict = await ensureEmailChecked(hr);
+    // `null` means DNS could not answer — fail open and send.
+    if (verdict.valid !== false) return hr;
+
+    await markInvalid(hr, verdict, summary.day);
+    summary.skippedInvalid += 1;
+  }
+
+  summary.skipLimitHit = true;
+  console.warn(
+    `[skip-invalid] ${config.maxValidationSkipsPerRound} consecutive invalid addresses — ` +
+      'giving up on this send slot. Run `npm run validate` to clean the list in bulk.'
+  );
+  return null;
 }
 
 function resumeAttachment() {
@@ -171,7 +279,7 @@ async function sendOne(account, hr) {
  */
 async function runRound(reason = 'scheduled') {
   const day = dayKey();
-  const summary = { day, at: clock(), reason, sent: 0, failed: 0, skipped: [], accounts: [] };
+  const summary = { day, at: clock(), reason, sent: 0, failed: 0, skippedInvalid: 0, skipped: [], accounts: [] };
 
   console.log(`\n=== round start (${reason}) ${day} ${clock()} ${config.timezone} ===`);
 
@@ -189,11 +297,13 @@ async function runRound(reason = 'scheduled') {
     const accountResult = { account: account.user, sent: 0, failed: 0, usedBefore: used };
 
     for (let i = 0; i < toSend; i += 1) {
-      const hr = await claimNextHr();
+      const hr = await claimValidHr(summary);
 
       if (!hr) {
-        console.log('[done] no unsent HR records left in the database');
-        accountResult.exhausted = true;
+        if (!summary.skipLimitHit) {
+          console.log('[done] no unsent HR records left in the database');
+          accountResult.exhausted = true;
+        }
         break;
       }
 
@@ -215,23 +325,32 @@ async function runRound(reason = 'scheduled') {
     summary.accounts.push(accountResult);
   }
 
-  console.log(`=== round end: ${summary.sent} sent, ${summary.failed} failed ===\n`);
+  console.log(
+    `=== round end: ${summary.sent} sent, ${summary.failed} failed` +
+      (summary.skippedInvalid ? `, ${summary.skippedInvalid} skipped (invalid address)` : '') +
+      ' ===\n'
+  );
   return summary;
 }
 
 async function getStats() {
   const day = dayKey();
 
-  const [total, sent, pending, failed] = await Promise.all([
+  const [total, sent, pending, failed, invalidEmail, unchecked] = await Promise.all([
     HrRecord.countDocuments({ type: 'HR' }),
     HrRecord.countDocuments({ type: 'HR', isMailSent: true }),
+    // Must mirror claimNextHr()'s filter, or daysToFinish counts addresses that will
+    // never be mailed.
     HrRecord.countDocuments({
       type: 'HR',
       isMailSent: { $ne: true },
       permanentlyFailed: { $ne: true },
       Email: { $exists: true, $nin: ['', null] },
+      emailValid: { $ne: false },
     }),
     HrRecord.countDocuments({ type: 'HR', permanentlyFailed: true }),
+    HrRecord.countDocuments({ type: 'HR', emailValid: false }),
+    HrRecord.countDocuments({ type: 'HR', isMailSent: { $ne: true }, emailValid: { $exists: false } }),
   ]);
 
   const perAccount = [];
@@ -251,7 +370,7 @@ async function getStats() {
     day,
     timezone: config.timezone,
     time: clock(),
-    hrRecords: { total, sent, pending, permanentlyFailed: failed },
+    hrRecords: { total, sent, pending, permanentlyFailed: failed, invalidEmail, unchecked },
     today: {
       sent: perAccount.reduce((sum, a) => sum + a.sentToday, 0),
       capacity: dailyCapacity,
@@ -266,4 +385,13 @@ async function getStats() {
   };
 }
 
-module.exports = { runRound, getStats, verifyAccounts, sentTodayCount, sendOne, claimNextHr };
+module.exports = {
+  runRound,
+  getStats,
+  verifyAccounts,
+  sentTodayCount,
+  sendOne,
+  claimNextHr,
+  claimValidHr,
+  ensureEmailChecked,
+};

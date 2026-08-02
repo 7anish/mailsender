@@ -45,7 +45,19 @@ npm run import data/hrs.csv     # needs an "Email" column; Name/Title/Company op
 npm run import data/hrs.json
 ```
 
-De-duplicates by email against both the file and the database.
+De-duplicates by email against both the file and the database, and checks every address
+against DNS as it goes.
+
+**4b. Clean the addresses already in Mongo**
+
+```bash
+npm run validate --  --dry     # report only, writes nothing
+npm run validate               # stamp the verdicts
+```
+
+Checks syntax and confirms the domain actually accepts mail (MX, or an A record per
+RFC 5321). Dead domains are marked and never claimed again, so send slots are not spent
+on mail that cannot be delivered. See [Address validation](#address-validation).
 
 **5. Send yourself a test from all three accounts**
 
@@ -85,9 +97,38 @@ npm start
 | `JITTER_MIN_MS` / `JITTER_MAX_MS` | `20s` / `4m` | Random pause before each send. |
 | `DRY_RUN` | `false` | Log instead of send. |
 | `RUN_ON_STARTUP` | `false` | Fire a round on boot rather than waiting for the hour. |
+| `EMAIL_VALIDATION` | `true` | Master switch for the pre-send address check. |
+| `EMAIL_RECHECK_DAYS` | `30` | Re-verify a record whose verdict is older than this. |
+| `MX_CACHE_TTL_DAYS` | `7` | In-process cache lifetime for domain lookups. |
+| `DNS_TIMEOUT_MS` | `5000` | Hard cap per DNS lookup. |
+| `DNS_SERVERS` | *(system)* | Comma-separated resolvers, e.g. `1.1.1.1,8.8.8.8`. |
+| `MAX_VALIDATION_SKIPS_PER_ROUND` | `50` | Consecutive bad addresses before a send slot is abandoned. |
 
 **Want 60/day?** Set `PER_ACCOUNT_PER_ROUND=2` and `DAILY_LIMIT_PER_ACCOUNT=20`. Do not do this
 on brand-new accounts.
+
+## Address validation
+
+Before a record is allowed to consume a send slot it is checked for valid syntax, common
+domain typos (`gmial.com`), and a DNS record proving the domain accepts mail — an MX, or an
+A record per RFC 5321's implicit MX rule. Failures are marked `emailValid: false` and
+`permanentlyFailed`, logged to `sendlogs` with status `skipped-invalid`, and the round
+immediately claims a replacement, so throughput stays at the configured rate.
+
+The verdict is tri-state. When the resolver cannot answer at all — timeout, SERVFAIL,
+no network — the result is **unknown**, the send proceeds, and nothing is written. A flaky
+resolver is not evidence that an address is bad, and marking thousands of good contacts dead
+would not be recoverable.
+
+**What this cannot do:** prove a mailbox exists. `someone@realcompany.com` for a person who
+has left still has perfect MX and will still bounce. Only reading the bounce NDRs back over
+IMAP catches those, which this app does not yet do.
+
+**If every address comes back `unknown`:** `dns.resolveMx()` talks DNS directly rather than
+asking the OS, so a host whose resolver config points somewhere dead fails every lookup while
+ordinary browsing still works. The validator detects this and falls back to public DNS
+automatically; set `DNS_SERVERS` to pin it explicitly. Note that a `mongodb+srv://` URI needs
+the same machinery for its SRV lookup, so a broken resolver breaks the database connection too.
 
 ## Deployment
 
@@ -135,11 +176,17 @@ The `hrs` collection is read as-is; the app writes back progress fields.
   "templateId": null,
   "attempts": 0,
   "lastError": null,
-  "permanentlyFailed": false
+  "permanentlyFailed": false,
+
+  "emailValid": true,
+  "emailCheckedAt": "2026-08-02T09:00:00.000Z",
+  "emailCheckCode": "mx",
+  "emailCheckReason": "MX aspmx.l.google.com"
 }
 ```
 
-Only `type: "HR"` records with `isMailSent` unset/false and a valid `Email` are picked up.
+Only `type: "HR"` records with `isMailSent` unset/false, `emailValid` not `false`, and a
+non-empty `Email` are picked up.
 Records are claimed atomically, so a manual `/run` overlapping a scheduled round can never
 double-send. A record failing 3 times is marked `permanentlyFailed` and skipped.
 
@@ -153,6 +200,7 @@ src/
   app.js                 Express server + bootstrap
   config.js              Env parsing, the 3 accounts, candidate details
   mailer.js              Quota checks, atomic claim, send, logging
+  validator.js           Syntax + MX/DNS deliverability check
   scheduler.js           node-cron hourly rounds
   models/                HrRecord, SendLog
   templates/
@@ -161,6 +209,7 @@ src/
     picker.js            Rotation that avoids recent repeats
 scripts/
   import-hrs.js          CSV/JSON bulk import
+  validate-emails.js     Backfills the address check across the DB
   test-send.js           Test mail from every account
 public/
   Anish_Resume.pdf       Attached to every mail

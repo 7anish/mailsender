@@ -12,6 +12,7 @@ const mongoose = require('mongoose');
 
 const config = require('../src/config');
 const HrRecord = require('../src/models/HrRecord');
+const { validateEmail } = require('../src/validator');
 
 const file = process.argv[2];
 
@@ -92,8 +93,6 @@ function csvToRecords(raw) {
   }));
 }
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
 async function main() {
   const filePath = path.resolve(file);
   const raw = fs.readFileSync(filePath, 'utf8');
@@ -106,13 +105,16 @@ async function main() {
   await mongoose.connect(config.mongoUri, { dbName: config.dbName });
 
   const seen = new Set();
-  const stats = { inserted: 0, duplicateInFile: 0, alreadyInDb: 0, invalid: 0 };
+  const stats = { inserted: 0, duplicateInFile: 0, alreadyInDb: 0, invalid: 0, badDomain: 0 };
 
   for (const row of rows) {
-    const email = String(row.Email || row.email || '').trim().toLowerCase();
+    const verdict = await validateEmail(row.Email || row.email || '');
+    const email = verdict.email;
 
-    if (!EMAIL_RE.test(email)) {
+    // Malformed addresses are worthless — drop them at the door, as before.
+    if (verdict.code === 'syntax' || verdict.code === 'typo-domain') {
       stats.invalid += 1;
+      console.warn(`  [invalid] ${email || '(blank)'}: ${verdict.reason}`);
       continue;
     }
     if (seen.has(email)) {
@@ -127,7 +129,7 @@ async function main() {
       continue;
     }
 
-    await HrRecord.create({
+    const record = {
       Name: row.Name || row.name || '',
       Email: email,
       Title: row.Title || row.title || '',
@@ -136,16 +138,44 @@ async function main() {
       isMailSent: false,
       isFollowUp: false,
       attempts: 0,
-    });
-    stats.inserted += 1;
+    };
+
+    // A dead domain still gets a row — inserting it keeps the audit trail and stops the
+    // same bad address sneaking back in on the next import via the de-dupe check above.
+    // `valid === null` means DNS could not answer; leave it unstamped and let the
+    // send-time check decide later.
+    if (verdict.valid !== null) {
+      record.emailValid = verdict.valid;
+      record.emailCheckedAt = new Date();
+      record.emailCheckCode = verdict.code;
+      record.emailCheckReason = verdict.reason;
+    }
+
+    if (verdict.valid === false) {
+      record.permanentlyFailed = true;
+      record.lastError = `invalid address: ${verdict.reason}`;
+      stats.badDomain += 1;
+      console.warn(`  [bad domain] ${email}: ${verdict.reason}`);
+    } else {
+      stats.inserted += 1;
+    }
+
+    await HrRecord.create(record);
   }
 
-  const pending = await HrRecord.countDocuments({ type: 'HR', isMailSent: { $ne: true } });
+  // Mirrors claimNextHr(): flagged rows exist in the DB but will never be mailed, so
+  // counting them would inflate the projection.
+  const pending = await HrRecord.countDocuments({
+    type: 'HR',
+    isMailSent: { $ne: true },
+    permanentlyFailed: { $ne: true },
+    emailValid: { $ne: false },
+  });
   const capacity = config.accounts.length * config.dailyLimitPerAccount;
 
   console.log('\nImport complete:');
   console.table(stats);
-  console.log(`Pending in DB: ${pending}`);
+  console.log(`Sendable pending in DB: ${pending}`);
   console.log(`At ${capacity} mails/day that is ~${Math.ceil(pending / capacity)} days to work through.`);
 
   await mongoose.disconnect();

@@ -14,7 +14,9 @@ const sendLogSchema = new mongoose.Schema({
   company: String,
   templateId: String,
   subject: String,
-  status: { type: String, enum: ['sent', 'failed'], default: 'sent' },
+  // 'skipped-invalid': validation rejected the address, nothing was transmitted.
+  // It never counts against the daily quota — sentTodayCount() only counts 'sent'.
+  status: { type: String, enum: ['sent', 'failed', 'skipped-invalid'], default: 'sent' },
   error: String,
   messageId: String,
   createdAt: { type: Date, default: Date.now },

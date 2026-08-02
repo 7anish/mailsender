@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node src/app.js",
     "import": "node scripts/import-hrs.js",
+    "validate": "node scripts/validate-emails.js",
     "test:send": "node scripts/test-send.js"
   },
   "dependencies": {
